@@ -68,6 +68,22 @@ pub fn text(report: &Report) -> String {
                     permille % 10
                 );
             }
+            if let Some(permille) = status.worker_cpu_permille {
+                let _ = writeln!(
+                    out,
+                    "Denoiser worker CPU: {}.{}% of one core",
+                    permille / 10,
+                    permille % 10
+                );
+            }
+            if let Some(permille) = status.callback_cpu_permille {
+                let _ = writeln!(
+                    out,
+                    "Audio callback CPU: {}.{}% of one core",
+                    permille / 10,
+                    permille % 10
+                );
+            }
             let _ = writeln!(
                 out,
                 "Engine last update: {} s ago",
