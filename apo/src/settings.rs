@@ -603,9 +603,15 @@ pub struct EngineStatus {
     pub underruns: u64,
     /// Samples skipped to keep latency bounded.
     pub skipped: u64,
-    /// Clean Mic's own CPU use over the last 10 seconds, in tenths of a percent
+    /// Clean Mic's total CPU use over the last 10 seconds, in tenths of a percent
     /// of one core (denoiser thread plus audio callback).
     pub cpu_permille: Option<u32>,
+    /// Denoiser worker CPU use over the same window, in tenths of a percent
+    /// of one core.
+    pub worker_cpu_permille: Option<u32>,
+    /// Real-time audio callback CPU use over the same window, in tenths of a
+    /// percent of one core.
+    pub callback_cpu_permille: Option<u32>,
 }
 
 pub fn parse_status(text: &str) -> Option<EngineStatus> {
@@ -620,6 +626,8 @@ pub fn parse_status(text: &str) -> Option<EngineStatus> {
         underruns: 0,
         skipped: 0,
         cpu_permille: None,
+        worker_cpu_permille: None,
+        callback_cpu_permille: None,
     };
     let mut seen = false;
     for line in text.lines() {
@@ -638,6 +646,8 @@ pub fn parse_status(text: &str) -> Option<EngineStatus> {
             "skipped" => status.skipped = value.parse().ok()?,
             // Optional and newer: a bad value is ignored, not fatal.
             "cpu_permille" => status.cpu_permille = value.parse().ok(),
+            "worker_cpu_permille" => status.worker_cpu_permille = value.parse().ok(),
+            "callback_cpu_permille" => status.callback_cpu_permille = value.parse().ok(),
             "updated_unix" => {
                 status.updated_unix = value.parse().ok()?;
                 seen = true;
@@ -709,9 +719,20 @@ pub fn reset_stream_fault() {
     STREAM_DEGRADED.store(false, Ordering::Relaxed);
 }
 
-fn write_status(cpu_permille: Option<u32>, flowing: bool) {
+fn write_status(
+    cpu_permille: Option<u32>,
+    worker_cpu_permille: Option<u32>,
+    callback_cpu_permille: Option<u32>,
+    flowing: bool,
+) {
     let cpu_line = cpu_permille
         .map(|value| format!("cpu_permille = {value}\n"))
+        .unwrap_or_default();
+    let worker_cpu_line = worker_cpu_permille
+        .map(|value| format!("worker_cpu_permille = {value}\n"))
+        .unwrap_or_default();
+    let callback_cpu_line = callback_cpu_permille
+        .map(|value| format!("callback_cpu_permille = {value}\n"))
         .unwrap_or_default();
     let degraded = STREAM_DEGRADED.load(Ordering::Relaxed);
     let text = format!(
@@ -725,7 +746,7 @@ fn write_status(cpu_permille: Option<u32>, flowing: bool) {
          skipped = {}\n\
          flowing = {flowing}\n\
          degraded = {degraded}\n\
-         {}",
+         {}{}{}",
         std::process::id(),
         PROCESSED_FRAMES.load(Ordering::Relaxed),
         STREAM_RATE.load(Ordering::Relaxed),
@@ -733,7 +754,9 @@ fn write_status(cpu_permille: Option<u32>, flowing: bool) {
         unix_seconds(),
         crate::denoise::UNDERRUNS.load(Ordering::Relaxed),
         crate::denoise::SKIPPED.load(Ordering::Relaxed),
-        cpu_line
+        cpu_line,
+        worker_cpu_line,
+        callback_cpu_line
     );
     // Best effort: write to a temp file and rename so readers never see a
     // half-written file.
@@ -790,6 +813,8 @@ pub fn start_watcher() {
                 let mut next_heartbeat = now + HEARTBEAT;
                 let mut idle_since: Option<Instant> = None;
                 let mut cpu = CpuMeter::new();
+                let mut worker_cpu = CpuMeter::new();
+                let mut callback_cpu = CpuMeter::new();
                 let mut was_flowing = false;
                 loop {
                     // While audio flows: live meter at 20 Hz. With no audio
@@ -834,12 +859,20 @@ pub fn start_watcher() {
                         // Averaged over the last 10 s while audio flows.
                         if !flowing {
                             cpu.restart();
+                            worker_cpu.restart();
+                            callback_cpu.restart();
                         }
                         let load = cpu.sample(now).filter(|_| flowing);
+                        let worker_load = worker_cpu
+                            .sample_total(now, WORKER_CPU_NS.load(Ordering::Relaxed))
+                            .filter(|_| flowing);
+                        let callback_load = callback_cpu
+                            .sample_total(now, CALLBACK_NS.load(Ordering::Relaxed))
+                            .filter(|_| flowing);
                         if flowing || was_flowing != flowing || now >= next_heartbeat {
                             last_frames = frames;
                             next_heartbeat = now + HEARTBEAT;
-                            write_status(load, flowing);
+                            write_status(load, worker_load, callback_load, flowing);
                             was_flowing = flowing;
                         }
                     }
@@ -1187,11 +1220,21 @@ mod tests {
     #[test]
     fn status_cpu_is_optional_and_lenient() {
         let base = "process_id = 1\nupdated_unix = 5\n";
-        let with_cpu = parse_status(&format!("{base}cpu_permille = 23\n")).unwrap();
+        let with_cpu = parse_status(&format!(
+            "{base}cpu_permille = 23\nworker_cpu_permille = 8\ncallback_cpu_permille = 15\n"
+        ))
+        .unwrap();
         assert_eq!(with_cpu.cpu_permille, Some(23));
-        // A broken value is dropped, the rest of the status still counts.
-        let broken = parse_status(&format!("{base}cpu_permille = lots\n")).unwrap();
+        assert_eq!(with_cpu.worker_cpu_permille, Some(8));
+        assert_eq!(with_cpu.callback_cpu_permille, Some(15));
+        // Broken optional values are dropped without invalidating the rest.
+        let broken = parse_status(&format!(
+            "{base}cpu_permille = lots\nworker_cpu_permille = bad\ncallback_cpu_permille = 12\n"
+        ))
+        .unwrap();
         assert_eq!(broken.cpu_permille, None);
+        assert_eq!(broken.worker_cpu_permille, None);
+        assert_eq!(broken.callback_cpu_permille, Some(12));
         assert_eq!(broken.process_id, 1);
     }
 
