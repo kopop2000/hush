@@ -612,6 +612,9 @@ pub struct EngineStatus {
     /// Real-time audio callback CPU use over the same window, in tenths of a
     /// percent of one core.
     pub callback_cpu_permille: Option<u32>,
+    /// Cumulative zero samples emitted by the denoiser while loading,
+    /// priming its queue, or recovering from a short worker underrun.
+    pub worker_silence_samples: Option<u64>,
 }
 
 pub fn parse_status(text: &str) -> Option<EngineStatus> {
@@ -628,6 +631,7 @@ pub fn parse_status(text: &str) -> Option<EngineStatus> {
         cpu_permille: None,
         worker_cpu_permille: None,
         callback_cpu_permille: None,
+        worker_silence_samples: None,
     };
     let mut seen = false;
     for line in text.lines() {
@@ -648,6 +652,7 @@ pub fn parse_status(text: &str) -> Option<EngineStatus> {
             "cpu_permille" => status.cpu_permille = value.parse().ok(),
             "worker_cpu_permille" => status.worker_cpu_permille = value.parse().ok(),
             "callback_cpu_permille" => status.callback_cpu_permille = value.parse().ok(),
+            "worker_silence_samples" => status.worker_silence_samples = value.parse().ok(),
             "updated_unix" => {
                 status.updated_unix = value.parse().ok()?;
                 seen = true;
@@ -734,6 +739,10 @@ fn write_status(
     let callback_cpu_line = callback_cpu_permille
         .map(|value| format!("callback_cpu_permille = {value}\n"))
         .unwrap_or_default();
+    let worker_silence_line = format!(
+        "worker_silence_samples = {}\n",
+        crate::denoise::WORKER_SILENCE_SAMPLES.load(Ordering::Relaxed)
+    );
     let degraded = STREAM_DEGRADED.load(Ordering::Relaxed);
     let text = format!(
         "# Written by the Hush APO inside audiodg.exe\n\
@@ -746,7 +755,7 @@ fn write_status(
          skipped = {}\n\
          flowing = {flowing}\n\
          degraded = {degraded}\n\
-         {}{}{}",
+         {}{}{}{}",
         std::process::id(),
         PROCESSED_FRAMES.load(Ordering::Relaxed),
         STREAM_RATE.load(Ordering::Relaxed),
@@ -756,7 +765,8 @@ fn write_status(
         crate::denoise::SKIPPED.load(Ordering::Relaxed),
         cpu_line,
         worker_cpu_line,
-        callback_cpu_line
+        callback_cpu_line,
+        worker_silence_line
     );
     // Best effort: write to a temp file and rename so readers never see a
     // half-written file.
@@ -1214,6 +1224,7 @@ mod tests {
         assert_eq!(status.rate, 48_000);
         assert_eq!(status.channels, 2);
         assert_eq!(status.cpu_permille, None);
+        assert_eq!(status.worker_silence_samples, None);
         assert!(parse_status("garbage").is_none());
     }
 
@@ -1221,20 +1232,22 @@ mod tests {
     fn status_cpu_is_optional_and_lenient() {
         let base = "process_id = 1\nupdated_unix = 5\n";
         let with_cpu = parse_status(&format!(
-            "{base}cpu_permille = 23\nworker_cpu_permille = 8\ncallback_cpu_permille = 15\n"
+            "{base}cpu_permille = 23\nworker_cpu_permille = 8\ncallback_cpu_permille = 15\nworker_silence_samples = 960\n"
         ))
         .unwrap();
         assert_eq!(with_cpu.cpu_permille, Some(23));
         assert_eq!(with_cpu.worker_cpu_permille, Some(8));
         assert_eq!(with_cpu.callback_cpu_permille, Some(15));
+        assert_eq!(with_cpu.worker_silence_samples, Some(960));
         // Broken optional values are dropped without invalidating the rest.
         let broken = parse_status(&format!(
-            "{base}cpu_permille = lots\nworker_cpu_permille = bad\ncallback_cpu_permille = 12\n"
+            "{base}cpu_permille = lots\nworker_cpu_permille = bad\ncallback_cpu_permille = 12\nworker_silence_samples = many\n"
         ))
         .unwrap();
         assert_eq!(broken.cpu_permille, None);
         assert_eq!(broken.worker_cpu_permille, None);
         assert_eq!(broken.callback_cpu_permille, Some(12));
+        assert_eq!(broken.worker_silence_samples, None);
         assert_eq!(broken.process_id, 1);
     }
 
