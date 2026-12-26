@@ -1079,7 +1079,8 @@ impl CleanMic {
             // The common microphone case is mono. Avoid creating an iterator
             // and summing a one-element slice for every sample.
             let mut mono = if self.channels == 1 {
-                frame[0]
+                // Match Iterator::sum's initial 0.0 addition exactly.
+                0.0_f32 + frame[0]
             } else {
                 frame.iter().sum::<f32>() / self.channels as f32
             };
