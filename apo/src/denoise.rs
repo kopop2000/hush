@@ -55,6 +55,10 @@ fn queue_sizes(native_rate: u32) -> (usize, usize, usize) {
 /// bounded.
 pub static UNDERRUNS: AtomicU64 = AtomicU64::new(0);
 pub static SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Cumulative number of zero samples emitted while the worker was loading,
+/// priming its queue, or recovering from a short underrun. Published in
+/// batches, never with an atomic operation for every real-time sample.
+pub static WORKER_SILENCE_SAMPLES: AtomicU64 = AtomicU64::new(0);
 
 /// Most noise removal allowed (dB) at 100% strength.
 ///
@@ -906,6 +910,8 @@ pub struct ThreadedDenoiser {
     max_queued: usize,
     watchdog_limit: usize,
     underrun_samples: usize,
+    /// Zero-output samples accumulated locally and published in batches.
+    pending_silence_samples: u64,
     #[cfg(feature = "experimental-startup-watchdog")]
     loading_remaining: usize,
     fallback: bool,
@@ -1035,6 +1041,7 @@ impl ThreadedDenoiser {
             max_queued,
             watchdog_limit: samples_for_ms(native_rate, WATCHDOG_MS),
             underrun_samples: 0,
+            pending_silence_samples: 0,
             #[cfg(feature = "experimental-startup-watchdog")]
             loading_remaining: samples_for_ms(native_rate, 2_000),
             fallback: false,
@@ -1068,8 +1075,20 @@ impl ThreadedDenoiser {
         self.shared.gate_desk.store(gate.desk, Ordering::Relaxed);
     }
 
+    fn record_silence_sample(&mut self) {
+        self.pending_silence_samples = self.pending_silence_samples.saturating_add(1);
+    }
+
+    fn flush_pending_silence(&mut self) {
+        if self.pending_silence_samples != 0 {
+            WORKER_SILENCE_SAMPLES.fetch_add(self.pending_silence_samples, Ordering::Relaxed);
+            self.pending_silence_samples = 0;
+        }
+    }
+
     fn latch_fallback(&mut self) {
         if !self.fallback {
+            self.flush_pending_silence();
             self.fallback = true;
             self.shared.stop.store(true, Ordering::Release);
             crate::settings::report_worker_fallback();
@@ -1101,6 +1120,7 @@ impl ThreadedDenoiser {
                     return input;
                 }
             }
+            self.record_silence_sample();
             return 0.0;
         }
         let queued = self.from_worker.slots();
@@ -1112,9 +1132,11 @@ impl ThreadedDenoiser {
             if queued < self.cushion {
                 self.underrun_samples = self.underrun_samples.saturating_add(1);
                 if self.underrun_samples >= self.watchdog_limit {
+                    self.record_silence_sample();
                     self.latch_fallback();
                     return input;
                 }
+                self.record_silence_sample();
                 return 0.0;
             }
             self.primed = true;
@@ -1127,6 +1149,7 @@ impl ThreadedDenoiser {
         }
         match self.from_worker.pop() {
             Ok(sample) => {
+                self.flush_pending_silence();
                 self.underrun_samples = 0;
                 sample
             }
@@ -1134,6 +1157,7 @@ impl ThreadedDenoiser {
                 self.primed = false;
                 UNDERRUNS.fetch_add(1, Ordering::Relaxed);
                 self.underrun_samples = self.underrun_samples.saturating_add(1);
+                self.record_silence_sample();
                 if self.underrun_samples >= self.watchdog_limit {
                     self.latch_fallback();
                     input
@@ -1147,6 +1171,7 @@ impl ThreadedDenoiser {
 
 impl Drop for ThreadedDenoiser {
     fn drop(&mut self) {
+        self.flush_pending_silence();
         self.shared.stop.store(true, Ordering::Release);
         #[cfg(feature = "experimental-startup-watchdog")]
         if self.shared.state.load(Ordering::Acquire) == LOADING {
