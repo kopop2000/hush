@@ -14,7 +14,7 @@
 //! the input signal instead of leaving the microphone silent.
 
 use df::tract::{DfParams, DfTract, RuntimeParams};
-use ndarray::Array2;
+use ndarray::{Array2, ArrayViewMut2};
 use rubato::{
     FftFixedInOut, SincFixedIn, SincFixedOut, SincInterpolationParameters, SincInterpolationType,
     WindowFunction,
@@ -33,10 +33,16 @@ use std::{
 pub const HOP: usize = 480;
 /// The model's only supported sample rate.
 pub const RATE: u32 = 48_000;
-/// "Off" still runs the model with this (inaudible) limit so the latency
-/// stays identical: libDF's true bypass returns undelayed audio, which would
-/// make toggling click.
-const OFF_DB: f32 = 0.5;
+/// Zero attenuation asks libDF to bypass neural inference entirely.
+/// Pipeline supplies a preallocated dry delay so this remains latency-aligned.
+const OFF_DB: f32 = 0.0;
+/// Keep inference at a near-transparent limit when only the voice gate is
+/// active. The gate needs DeepFilterNet's local-SNR estimate to classify speech.
+const GATE_ONLY_DB: f32 = 0.5;
+/// Allow recurrent model state to warm for 200 ms after leaving true bypass.
+const BYPASS_WARMUP_FRAMES: usize = 20;
+/// Crossfade the denoiser and latency-matched dry paths over 50 ms.
+const BYPASS_MIX_STEP: f32 = 0.2;
 const WATCHDOG_MS: usize = 400;
 
 fn samples_for_ms(rate: u32, ms: usize) -> usize {
@@ -266,7 +272,6 @@ impl VoiceGate {
 struct Model {
     df: DfTract,
     noisy: Array2<f32>,
-    enhanced: Array2<f32>,
     atten_db: f32,
     input_gain: f32,
     cleaner: Option<crate::protection::ProtectionCleaner>,
@@ -313,7 +318,6 @@ impl Model {
             },
             df: model,
             noisy: Array2::zeros((1, HOP)),
-            enhanced: Array2::zeros((1, HOP)),
             atten_db: 100.0,
         })
     }
@@ -334,7 +338,7 @@ impl Model {
         // while filling the model input instead of scanning the same frame
         // a second time. Offline configurations without the cleaner avoid
         // the extra accumulation entirely.
-        let input_power = if self.cleaner.is_some() {
+        let input_power = if self.cleaner.is_some() && self.atten_db > GATE_ONLY_DB {
             let mut power = 0.0_f32;
             if self.input_gain == 1.0 {
                 for (slot, &sample) in self.noisy.iter_mut().zip(input) {
@@ -362,16 +366,17 @@ impl Model {
             }
             None
         };
-        let lsnr = self
-            .df
-            .process(self.noisy.view(), self.enhanced.view_mut())
-            .ok()?;
-        output.copy_from_slice(self.enhanced.as_slice().unwrap());
+        // Give libDF the caller's preallocated output slice directly. This
+        // removes one 480-sample copy per 10 ms frame without changing values.
+        let enhanced = ArrayViewMut2::from_shape((1, HOP), output).ok()?;
+        let lsnr = self.df.process(self.noisy.view(), enhanced).ok()?;
         if let Some(cleaner) = &mut self.cleaner {
             let noisy = self.noisy.as_slice().unwrap();
-            // libDF returns zeros without advancing the STFT below this
-            // power threshold; keep the correction history in step.
-            if input_power.is_some_and(|power| power >= 1e-7) {
+            if self.atten_db <= GATE_ONLY_DB {
+                // Keep its STFT history synchronized while its correction is
+                // bypassed, but skip the separate power scan above.
+                cleaner.process(noisy, output, self.atten_db, false);
+            } else if input_power.is_some_and(|power| power >= 1e-7) {
                 cleaner.process(noisy, output, self.atten_db, learn_noise && lsnr < 0.0);
             }
         }
@@ -399,6 +404,49 @@ impl Model {
     }
 }
 
+/// The requested attenuation, adjusted for gate-only mode.
+///
+/// At zero suppression strength the voice gate still needs DeepFilterNet's
+/// local-SNR estimate. Keep the model at its former near-transparent limit
+/// in that case; only bypass inference when both suppression and gate are off.
+fn pipeline_attenuation(atten_db: f32, gate: GateConfig) -> f32 {
+    if atten_db <= OFF_DB && gate.enabled {
+        GATE_ONLY_DB
+    } else {
+        atten_db
+    }
+}
+
+/// Crossfade two already time-aligned model-rate frames. The steady-state
+/// endpoints are copied directly so normal enabled audio remains bit-exact.
+fn blend_frames(
+    dry: &[f32; HOP],
+    wet: &[f32; HOP],
+    mix_start: f32,
+    mix_end: f32,
+) -> [f32; HOP] {
+    if mix_start == 0.0 && mix_end == 0.0 {
+        return *dry;
+    }
+    if mix_start == 1.0 && mix_end == 1.0 {
+        return *wet;
+    }
+
+    let mut mixed = [0.0_f32; HOP];
+    for (index, sample) in mixed.iter_mut().enumerate() {
+        let t = (index + 1) as f32 / HOP as f32;
+        let mix = mix_start + (mix_end - mix_start) * t;
+        *sample = if mix <= 0.0 {
+            dry[index]
+        } else if mix >= 1.0 {
+            wet[index]
+        } else {
+            dry[index] + mix * (wet[index] - dry[index])
+        };
+    }
+    mixed
+}
+
 /// One model step plus the gate; shared by both denoiser flavours.
 struct Pipeline {
     model: Option<Model>,
@@ -406,6 +454,13 @@ struct Pipeline {
     vad: Box<nnnoiseless::DenoiseState<'static>>,
     protection: SpeechProtection,
     pause_tail: Option<PauseTail>,
+    /// Raw input delayed to match libDF's lookahead plus the gate's one frame.
+    dry_delay: std::collections::VecDeque<[f32; HOP]>,
+    requested_active: Option<bool>,
+    effective_atten_db: f32,
+    denoiser_mix: f32,
+    warmup_frames: usize,
+    last_gate: GateConfig,
 }
 
 struct PauseTail {
@@ -530,8 +585,18 @@ impl SpeechProtection {
 
 impl Pipeline {
     fn new(options: DenoiseOptions, talking: Arc<AtomicBool>) -> Self {
+        let model = Model::load(options);
+        // libDF normally emits samples delayed by (lookahead + 1) hops.
+        // Its 0 dB inference bypass is immediate, so keep an aligned dry path.
+        let dry_frames = model
+            .as_ref()
+            .map(|model| model.df.lookahead.saturating_add(1))
+            .unwrap_or(0);
+        let mut dry_delay = std::collections::VecDeque::with_capacity(dry_frames);
+        dry_delay.resize(dry_frames, [0.0; HOP]);
+
         Self {
-            model: Model::load(options),
+            model,
             gate: VoiceGate::new(),
             vad: nnnoiseless::DenoiseState::new(),
             protection: SpeechProtection::with_cap(options.speech_protection_db, talking),
@@ -542,10 +607,87 @@ impl Pipeline {
                     quiet: 0,
                 },
             ),
+            dry_delay,
+            requested_active: None,
+            effective_atten_db: OFF_DB,
+            denoiser_mix: 0.0,
+            warmup_frames: 0,
+            last_gate: GateConfig {
+                enabled: false,
+                threshold_db: 0.0,
+                desk: false,
+            },
         }
     }
 
     fn run(&mut self, input: &[f32; HOP], atten_db: f32, gate: GateConfig) -> Option<[f32; HOP]> {
+        let requested_atten = pipeline_attenuation(atten_db, gate);
+        let requested_active = requested_atten > OFF_DB;
+
+        match self.requested_active {
+            None => {
+                // Preserve the existing startup behaviour: an initially
+                // enabled stream starts on the processed path immediately.
+                self.requested_active = Some(requested_active);
+                self.denoiser_mix = if requested_active { 1.0 } else { 0.0 };
+                self.effective_atten_db = if requested_active {
+                    requested_atten
+                } else {
+                    OFF_DB
+                };
+                self.last_gate = gate;
+            }
+            Some(previous) if previous != requested_active => {
+                self.requested_active = Some(requested_active);
+                if requested_active {
+                    // If the dry fade has completed, the model's recurrent
+                    // state has not advanced during bypass. Warm it before
+                    // blending the processed path back in.
+                    if self.denoiser_mix == 0.0 || self.effective_atten_db <= OFF_DB {
+                        if self.model.is_some() {
+                            self.warmup_frames = BYPASS_WARMUP_FRAMES;
+                            self.gate = VoiceGate::new();
+                        } else {
+                            self.warmup_frames = 0;
+                            self.denoiser_mix = 1.0;
+                        }
+                    } else {
+                        // The user reversed a fade before bypass completed;
+                        // the model is still running and needs no warm-up.
+                        self.warmup_frames = 0;
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+
+        if requested_active {
+            self.effective_atten_db = requested_atten;
+            self.last_gate = gate;
+        } else {
+            self.warmup_frames = 0;
+        }
+
+        let warming = requested_active && self.warmup_frames > 0;
+        let mix_start = self.denoiser_mix;
+        let target_mix = if requested_active && !warming { 1.0 } else { 0.0 };
+        let mix_end = (mix_start
+            + (target_mix - mix_start).clamp(-BYPASS_MIX_STEP, BYPASS_MIX_STEP))
+        .clamp(0.0, 1.0);
+        self.denoiser_mix = mix_end;
+
+        let detection_gate = if requested_active { gate } else { self.last_gate };
+        let output_gate = if requested_active && !warming {
+            gate
+        } else if !requested_active && mix_end > 0.0 {
+            self.last_gate
+        } else {
+            GateConfig {
+                enabled: false,
+                ..gate
+            }
+        };
+
         let mut output = [0.0; HOP];
         let scaled = input.map(|x| (x * 32768.0).clamp(-32768.0, 32767.0));
         let mut discarded_audio = [0.0; HOP];
@@ -555,7 +697,9 @@ impl Pipeline {
         } else {
             0.5
         };
-        let frame_atten = self.protection.attenuation(atten_db, probability);
+        let frame_atten = self
+            .protection
+            .attenuation(self.effective_atten_db, probability);
         let lsnr = match self.model.as_mut() {
             Some(model) => model.process(
                 input,
@@ -568,18 +712,26 @@ impl Pipeline {
                 35.0
             }
         };
-        // Talking: speech-like at the gate's (lenient) keep-open level,
-        // whether or not the gate itself is switched on.
-        let speech_like = self.model.is_some() && VoiceGate::classify(&output, lsnr, gate).1;
+        let speech_like = self.model.is_some()
+            && self.effective_atten_db > OFF_DB
+            && VoiceGate::classify(&output, lsnr, detection_gate).1;
         self.protection.observe(probability, speech_like);
-        // Without a working model there is no speech estimate: never gate.
-        let gate = GateConfig {
-            enabled: gate.enabled && self.model.is_some(),
-            ..gate
+
+        let dry = if self.dry_delay.is_empty() {
+            *input
+        } else {
+            let delayed = self.dry_delay.pop_front().unwrap_or([0.0; HOP]);
+            self.dry_delay.push_back(*input);
+            delayed
         };
-        let mut gated = self.gate.push(output, lsnr, gate);
+        let blended = blend_frames(&dry, &output, mix_start, mix_end);
+        let output_gate = GateConfig {
+            enabled: output_gate.enabled && self.model.is_some(),
+            ..output_gate
+        };
+        let mut gated = self.gate.push(blended, lsnr, output_gate);
         if let Some(tail) = &mut self.pause_tail {
-            if gate.enabled {
+            if output_gate.enabled {
                 // The gate returns the previous frame. Eight consecutive
                 // quiet decisions cover it as well as the current frame.
                 tail.apply(&mut gated, probability < 0.15 && lsnr < 0.0 && !speech_like);
@@ -587,6 +739,15 @@ impl Pipeline {
                 tail.gain = 1.0;
                 tail.quiet = 0;
             }
+        }
+
+        if warming {
+            self.warmup_frames -= 1;
+        }
+        // Keep the final fade-out frame model-aligned; disable inference only
+        // after that frame has been rendered through the latency-matched dry path.
+        if !requested_active && mix_end == 0.0 {
+            self.effective_atten_db = OFF_DB;
         }
         Some(gated)
     }
@@ -1205,6 +1366,74 @@ mod tests {
         threshold_db: 2.0,
         desk: false,
     };
+
+    #[test]
+    fn zero_suppression_keeps_model_active_for_gate_classification() {
+        let gate_on = GateConfig::from_sensitivity(true, 0.5, false);
+        let gate_off = GateConfig::from_sensitivity(false, 0.5, false);
+        assert_eq!(pipeline_attenuation(OFF_DB, gate_on), GATE_ONLY_DB);
+        assert_eq!(pipeline_attenuation(OFF_DB, gate_off), OFF_DB);
+    }
+
+    #[test]
+    fn disabled_denoiser_uses_exact_dry_audio_at_model_latency() {
+        let mut pipeline = Pipeline::new(
+            DenoiseOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let gate_off = GateConfig::from_sensitivity(false, 0.5, false);
+        let delay_frames = pipeline.dry_delay.len() + 1;
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+
+        for index in 0..delay_frames + 4 {
+            let input = frame((index + 1) as f32 * 0.01);
+            inputs.push(input);
+            outputs.push(
+                pipeline
+                    .run(&input, OFF_DB, gate_off)
+                    .expect("dry pipeline should always return a frame"),
+            );
+        }
+
+        for output in outputs.iter().take(delay_frames) {
+            assert_eq!(output, &[0.0; HOP]);
+        }
+        for index in delay_frames..outputs.len() {
+            assert_eq!(outputs[index], inputs[index - delay_frames]);
+        }
+    }
+
+    #[test]
+    fn reactivation_warms_model_then_crossfades_in_and_out() {
+        let mut pipeline = Pipeline::new(
+            DenoiseOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(pipeline.model.is_some(), "DeepFilterNet model should load");
+        let gate_off = GateConfig::from_sensitivity(false, 0.5, false);
+        let gate_on = GateConfig::from_sensitivity(true, 0.5, false);
+        let input = frame(0.02);
+
+        pipeline.run(&input, OFF_DB, gate_off).unwrap();
+        for _ in 0..BYPASS_WARMUP_FRAMES {
+            pipeline.run(&input, 6.0, gate_on).unwrap();
+            assert_eq!(pipeline.denoiser_mix, 0.0);
+        }
+        assert_eq!(pipeline.warmup_frames, 0);
+
+        for step in 1..=5 {
+            pipeline.run(&input, 6.0, gate_on).unwrap();
+            assert!((pipeline.denoiser_mix - step as f32 * BYPASS_MIX_STEP).abs() < 1e-5);
+        }
+        assert_eq!(pipeline.denoiser_mix, 1.0);
+
+        for _ in 0..5 {
+            pipeline.run(&input, OFF_DB, gate_off).unwrap();
+        }
+        assert_eq!(pipeline.denoiser_mix, 0.0);
+        assert_eq!(pipeline.effective_atten_db, OFF_DB);
+    }
 
     #[test]
     fn independent_vad_protects_speech_when_the_model_misses_it() {

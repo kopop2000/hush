@@ -62,7 +62,7 @@ pub fn text(report: &Report) -> String {
             let _ = writeln!(out, "Engine skipped samples: {}", status.skipped);
             if let Some(samples) = status.worker_silence_samples {
                 let milliseconds = if status.rate > 0 {
-                    (samples as u128 * 1000 / status.rate as u128)
+                    samples as u128 * 1000 / status.rate as u128
                 } else {
                     0
                 };

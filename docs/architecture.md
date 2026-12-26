@@ -142,6 +142,15 @@ back to every channel.
    input after 400 ms of continuous underruns.
    While the model loads (about 150 ms), the stream outputs silence; input
    queued during the load is dropped rather than played back fast.
+   - **True bypass.** When both suppression and the voice gate are off, libDF
+     receives a 0 dB limit and skips neural inference. A preallocated dry path
+     is delayed by the model's `lookahead + 1` frames, then by the gate's
+     existing one-frame delay, so switching does not change alignment. The
+     dry and processed paths crossfade over 50 ms; after bypass, the model
+     warms for 200 ms before the processed path fades back in.
+   - **Gate-only mode.** If suppression strength is zero but the voice gate
+     remains enabled, the model stays at a near-transparent 0.5 dB limit so
+     the gate still receives DeepFilterNet's local-SNR estimate.
    - Strength 0–100% maps to a removal limit of 6–30 dB.
    - **Speech protection.** While you talk, removal is capped at 6 dB, so
      weak syllables that the model mistakes for noise dip a little instead

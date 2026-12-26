@@ -65,6 +65,35 @@ A candidate change is kept only when:
 - The real PC test shows lower or equal CPU, no new underruns/skips and no audible crackle.
 - The change is documented and isolated in a commit so it can be reverted independently.
 
+## Grouped implementation in `perf/overhaul-v1`
+
+The branch now contains these grouped changes, pending the final Windows CI and
+real-microphone validation:
+
+- Separate worker and callback CPU readings, plus a cumulative count of samples
+  emitted as silence during worker loading, queue priming, and short underruns.
+- The existing per-buffer control hoist, exact mono fast path, and one-per-callback
+  AutoLevel gain publication from `perf/low-cpu-v1`.
+- Skip unity input-gain multiply/divide work, fuse the ProtectionCleaner input
+  energy scan into its existing input-copy pass, and pass the model output slice
+  directly to libDF instead of copying a second 480-sample frame.
+- When noise suppression and the voice gate are both disabled, bypass neural
+  inference at 0 dB and use a preallocated raw delay of `lookahead + 1` frames.
+  The existing gate delay keeps total timing aligned. Mode changes crossfade over
+  50 ms; after a fully dry interval, DeepFilterNet warms for 200 ms before
+  blending back in.
+- Preserve the gate at zero suppression strength by retaining a 0.5 dB
+  near-transparent model pass when gate classification still needs local SNR.
+- Keep the active denoising PCM path bit-exact against the v1.2.0 reference;
+  the intentionally changed dry bypass is checked by a dedicated exact-delay
+  regression test.
+
+Not included without measurement: short-underrun concealment, lower-rate
+compressor/envelope control, changing the idle worker wake strategy, alternate
+inference backends, quantization, or importing VST code. These affect timing,
+state, speech dynamics, or compatibility and will be considered only after
+the worker/callback/silence diagnostics and level-matched listening results.
+
 ## Explicit non-goals
 
 - No changes to `main` or upstream.

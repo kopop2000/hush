@@ -14,7 +14,9 @@ fn main() -> io::Result<()> {
     let mut writer = BufWriter::new(File::create(output)?);
     let mut seed = 0x624a_63b7_u32;
     for rate in [48_000, 44_100, 22_050] {
-        for enabled in [true, false] {
+        // The disabled mode intentionally uses the new aligned dry path;
+        // it is covered by a dedicated Pipeline regression test.
+        for enabled in [true] {
             let mut dsp = CleanMic::new_inline(rate, 1);
             let settings = MicSettings {
                 enabled,
