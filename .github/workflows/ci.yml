@@ -50,6 +50,24 @@ jobs:
           __COMPAT_LAYER: RunAsInvoker
         run: cargo test --locked --release -p hush-installer
 
+      - name: Package test installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item 'target\release\hush-installer.exe' 'dist\Hush-Setup-perf-low-cpu-v1.exe' -Force
+          $hash = (Get-FileHash 'dist\Hush-Setup-perf-low-cpu-v1.exe' -Algorithm SHA256).Hash.ToLower()
+          [System.IO.File]::WriteAllText(
+            'dist\Hush-Setup-perf-low-cpu-v1.sha256',
+            "$hash  Hush-Setup-perf-low-cpu-v1.exe`n"
+          )
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Hush-Setup-perf-low-cpu-v1
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
   test:
     runs-on: windows-latest
     timeout-minutes: 60
