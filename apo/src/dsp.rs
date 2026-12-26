@@ -426,7 +426,6 @@ impl AutoLevel {
                 self.gain_db = (self.gain_db - self.down_per_sample).max(desired);
             }
         }
-        LAST_AUTO_GAIN_BITS.store(self.gain_db.to_bits(), std::sync::atomic::Ordering::Relaxed);
         let gain = db_to_linear(self.gain_db);
         self.peaks
             .process(x * gain, before_eq * gain, self.pre_eq_mix)
@@ -1034,7 +1033,26 @@ impl CleanMic {
         }
         self.eq.configure(settings);
         let target_gain = db_to_linear(settings.gain_db.clamp(-24.0, 24.0));
+        // These controls are constant for the entire audio buffer. Keep them
+        // out of the per-sample loop; this does not change the DSP signal path.
+        let control_step = 1.0 / (self.rate as f32 * 0.010).max(1.0);
+        let high_pass_target = if settings.enabled && settings.high_pass {
+            1.0
+        } else {
+            0.0
+        };
+        let deesser_target = if settings.enabled && settings.deesser && self.rate >= 24_000 {
+            1.0
+        } else {
+            0.0
+        };
+        let leveler_target = if settings.leveler { 1.0 } else { 0.0 };
+        let click_enabled =
+            settings.enabled && settings.click_suppression && settings.noise_suppression;
+        let target_mix = if settings.enabled { 1.0 } else { 0.0 };
+        let max_gain = if settings.desk_mic { 18.0 } else { 12.0 };
         let (mut in_peak, mut out_peak) = (0.0_f32, 0.0_f32);
+        let mut auto_level_processed = false;
         // Click suppression only during ongoing speech (gate open > 50 ms).
         let frames = (samples.len() / self.channels) as u32;
         self.speaking = if self.denoiser.gate_open() {
@@ -1054,22 +1072,17 @@ impl CleanMic {
         }
 
         for frame in samples.chunks_exact_mut(self.channels) {
-            let control_step = 1.0 / (self.rate as f32 * 0.010).max(1.0);
-            let high_pass_target = if settings.enabled && settings.high_pass {
-                1.0
-            } else {
-                0.0
-            };
             self.high_pass_mix +=
                 (high_pass_target - self.high_pass_mix).clamp(-control_step, control_step);
-            let deesser_target = if settings.enabled && settings.deesser && self.rate >= 24_000 {
-                1.0
-            } else {
-                0.0
-            };
             self.deesser_mix +=
                 (deesser_target - self.deesser_mix).clamp(-control_step, control_step);
-            let mut mono = frame.iter().sum::<f32>() / self.channels as f32;
+            // The common microphone case is mono. Avoid creating an iterator
+            // and summing a one-element slice for every sample.
+            let mut mono = if self.channels == 1 {
+                frame[0]
+            } else {
+                frame.iter().sum::<f32>() / self.channels as f32
+            };
             if !mono.is_finite() {
                 mono = 0.0;
             }
@@ -1087,11 +1100,7 @@ impl CleanMic {
             let bypass = self.bypass_delay[self.bypass_position];
             self.bypass_delay[self.bypass_position] = out;
             self.bypass_position = (self.bypass_position + 1) % self.bypass_delay_len;
-            out = self.click_suppressor.process(
-                out,
-                armed,
-                settings.enabled && settings.click_suppression && settings.noise_suppression,
-            );
+            out = self.click_suppressor.process(out, armed, click_enabled);
             {
                 stages[1] = out;
                 let guarded = self.pop_guard.process(out);
@@ -1104,17 +1113,16 @@ impl CleanMic {
                 stages[3] = out;
                 // The level difference can be many dB, so the toggle fades
                 // over 50 ms; fully off, the leveler is not run at all.
-                let leveler_target = if settings.leveler { 1.0 } else { 0.0 };
                 self.leveler_mix += (leveler_target - self.leveler_mix)
                     .clamp(-control_step * 0.2, control_step * 0.2);
                 if self.leveler_mix > 0.0 {
-                    let max_gain = if settings.desk_mic { 18.0 } else { 12.0 };
                     let leveled = self.auto_level.process_with_activity(
                         out,
                         max_gain,
                         before_eq,
                         self.denoiser.speech_activity(),
                     );
+                    auto_level_processed = true;
                     out = crossfade(out, leveled, self.leveler_mix);
                 } else {
                     self.auto_level.activity_remaining = 0;
@@ -1130,7 +1138,6 @@ impl CleanMic {
                 out = self.limiter.process(out * self.output_gain);
                 stages[7] = out;
             }
-            let target_mix = if settings.enabled { 1.0 } else { 0.0 };
             self.wet_mix += (target_mix - self.wet_mix).clamp(-control_step, control_step);
             out = crossfade(bypass, out, self.wet_mix);
             self.output_gain += (1.0 - self.gain_coeff) * (target_gain - self.output_gain);
@@ -1165,6 +1172,17 @@ impl CleanMic {
             for sample in frame.iter_mut() {
                 *sample = out;
             }
+        }
+        // AutoLevel's shared value is only read when a new stream starts.
+        // Publish the final value once per callback instead of issuing an
+        // atomic write for every audio sample. The current stream's audio is
+        // unchanged; a concurrently starting stream may see at most one
+        // callback of age in this snapshot.
+        if auto_level_processed {
+            LAST_AUTO_GAIN_BITS.store(
+                self.auto_level.gain_db.to_bits(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
         if let Denoiser::Threaded(denoiser) = &self.denoiser {
             crate::denoise::GATE_OPEN
