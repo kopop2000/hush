@@ -326,17 +326,38 @@ impl Model {
             self.df.set_atten_lim(atten_db);
             self.atten_db = atten_db;
         }
-        if self.input_gain == 1.0 {
-            // Unity is the live default: preserve each sample exactly and
-            // avoid redundant multiply operations on the common path.
-            for (slot, &sample) in self.noisy.iter_mut().zip(input) {
-                *slot = sample;
+        // ProtectionCleaner needs the input-frame power. Accumulate it
+        // while filling the model input instead of scanning the same frame
+        // a second time. Offline configurations without the cleaner avoid
+        // the extra accumulation entirely.
+        let input_power = if self.cleaner.is_some() {
+            let mut power = 0.0_f32;
+            if self.input_gain == 1.0 {
+                for (slot, &sample) in self.noisy.iter_mut().zip(input) {
+                    *slot = sample;
+                    power += sample * sample;
+                }
+            } else {
+                for (slot, &sample) in self.noisy.iter_mut().zip(input) {
+                    let scaled = sample * self.input_gain;
+                    *slot = scaled;
+                    power += scaled * scaled;
+                }
             }
+            Some(power / HOP as f32)
         } else {
-            for (slot, &sample) in self.noisy.iter_mut().zip(input) {
-                *slot = sample * self.input_gain;
+            if self.input_gain == 1.0 {
+                // Unity is the live default: preserve samples exactly.
+                for (slot, &sample) in self.noisy.iter_mut().zip(input) {
+                    *slot = sample;
+                }
+            } else {
+                for (slot, &sample) in self.noisy.iter_mut().zip(input) {
+                    *slot = sample * self.input_gain;
+                }
             }
-        }
+            None
+        };
         let lsnr = self
             .df
             .process(self.noisy.view(), self.enhanced.view_mut())
@@ -346,7 +367,7 @@ impl Model {
             let noisy = self.noisy.as_slice().unwrap();
             // libDF returns zeros without advancing the STFT below this
             // power threshold; keep the correction history in step.
-            if noisy.iter().map(|x| x * x).sum::<f32>() / HOP as f32 >= 1e-7 {
+            if input_power.is_some_and(|power| power >= 1e-7) {
                 cleaner.process(noisy, output, self.atten_db, learn_noise && lsnr < 0.0);
             }
         }
