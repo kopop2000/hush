@@ -74,6 +74,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.99.0
         with:
           components: clippy
@@ -81,8 +83,14 @@ jobs:
         with:
           key: test
 
+      - name: Fetch upstream PCM reference
+        run: git fetch --depth=1 https://github.com/exelaguilar/hush.git c64211711970a4d8e133038037d48bbc34375445:refs/tags/v1.2.0
+
       - name: Test workspace
         run: cargo test --locked --workspace --exclude hush-installer --all-targets
+
+      - name: Compare unchanged DSP output with v1.2.0
+        run: ./tools/check-pcm.ps1 -Baseline v1.2.0
 
       - name: Clippy
         run: cargo clippy --locked --workspace --exclude hush-installer --all-targets -- -D warnings
