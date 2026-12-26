@@ -60,6 +60,17 @@ pub fn text(report: &Report) -> String {
             let _ = writeln!(out, "Engine channels: {}", status.channels);
             let _ = writeln!(out, "Engine underruns: {}", status.underruns);
             let _ = writeln!(out, "Engine skipped samples: {}", status.skipped);
+            if let Some(samples) = status.worker_silence_samples {
+                let milliseconds = if status.rate > 0 {
+                    (samples as u128 * 1000 / status.rate as u128)
+                } else {
+                    0
+                };
+                let _ = writeln!(
+                    out,
+                    "Denoiser silence emitted: {samples} samples (~{milliseconds} ms)"
+                );
+            }
             if let Some(permille) = status.cpu_permille {
                 let _ = writeln!(
                     out,
