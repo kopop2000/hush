@@ -326,8 +326,16 @@ impl Model {
             self.df.set_atten_lim(atten_db);
             self.atten_db = atten_db;
         }
-        for (slot, &sample) in self.noisy.iter_mut().zip(input) {
-            *slot = sample * self.input_gain;
+        if self.input_gain == 1.0 {
+            // Unity is the live default: preserve each sample exactly and
+            // avoid redundant multiply operations on the common path.
+            for (slot, &sample) in self.noisy.iter_mut().zip(input) {
+                *slot = sample;
+            }
+        } else {
+            for (slot, &sample) in self.noisy.iter_mut().zip(input) {
+                *slot = sample * self.input_gain;
+            }
         }
         let lsnr = self
             .df
@@ -346,12 +354,21 @@ impl Model {
         if let Some(dereverb) = &mut self.dereverb {
             dereverb.process(output, self.atten_db > OFF_DB);
         }
-        for sample in output.iter_mut() {
-            *sample = if sample.is_finite() {
-                *sample / self.input_gain
-            } else {
-                0.0
-            };
+        if self.input_gain == 1.0 {
+            // Keep the finite-value guard, but skip division by unity.
+            for sample in output.iter_mut() {
+                if !sample.is_finite() {
+                    *sample = 0.0;
+                }
+            }
+        } else {
+            for sample in output.iter_mut() {
+                *sample = if sample.is_finite() {
+                    *sample / self.input_gain
+                } else {
+                    0.0
+                };
+            }
         }
         Some(lsnr)
     }
